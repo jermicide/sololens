@@ -360,6 +360,59 @@ class BackgroundRemover:
         self._segmenter.close()
 
 
+def fit_to_target(
+    src: np.ndarray,
+    target_w: int,
+    target_h: int,
+    mode: str,
+    pad_bgr: tuple[int, int, int],
+) -> np.ndarray:
+    """Fit a processed frame into the broadcast aspect (crop or pad).
+
+    ``mode='crop'`` scales the source to cover the target and crops the
+    overflow (no resampling of the kept region, ideal for webcam framing).
+    ``mode='pad'`` scales the source to fit and fills the remainder with
+    ``pad_bgr``. Used when the virtual camera destination expects a different
+    aspect than the physical capture (e.g. a 4:3 conferencing app receiving a
+    16:9 webcam), so the image is never stretched.
+    """
+    sh, sw = src.shape[:2]
+    channels = src.shape[2] if src.ndim == 3 else 1
+    src_ar = sw / sh
+    tgt_ar = target_w / target_h
+    if abs(src_ar - tgt_ar) < 1e-3:
+        if (sw, sh) == (target_w, target_h):
+            return src
+        return np.ascontiguousarray(
+            cv2.resize(src, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        )
+
+    if mode == "crop":
+        if tgt_ar > src_ar:
+            nw, nh = target_w, int(round(target_w / src_ar))
+        else:
+            nh, nw = target_h, int(round(target_h * src_ar))
+        resized = cv2.resize(src, (nw, nh), interpolation=cv2.INTER_AREA)
+        y0 = (nh - target_h) // 2
+        x0 = (nw - target_w) // 2
+        return np.ascontiguousarray(resized[y0 : y0 + target_h, x0 : x0 + target_w])
+
+    if tgt_ar > src_ar:
+        nh, nw = target_h, int(round(target_h * src_ar))
+    else:
+        nw, nh = target_w, int(round(target_w / src_ar))
+    resized = cv2.resize(src, (nw, nh), interpolation=cv2.INTER_AREA)
+    if channels == 4:
+        canvas = np.zeros((target_h, target_w, 4), dtype=np.uint8)
+    else:
+        canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+        canvas[:] = pad_bgr
+    y0 = (target_h - nh) // 2
+    x0 = (target_w - nw) // 2
+    canvas[y0 : y0 + nh, x0 : x0 + nw] = resized
+    return np.ascontiguousarray(canvas)
+
+
 class VirtualBroadcaster:
     """Publish the latest processed frame on a paced worker thread.
 
@@ -515,8 +568,8 @@ def build_parser() -> argparse.ArgumentParser:
     camera = parser.add_argument_group("physical camera")
     camera.add_argument("--camera-index", type=int, help="camera index; auto-detect by default")
     camera.add_argument("--max-camera-index", type=int, default=5, help="highest index to probe")
-    camera.add_argument("--width", type=int, help="requested capture width")
-    camera.add_argument("--height", type=int, help="requested capture height")
+    camera.add_argument("--width", type=int, default=1920, help="requested capture width (default: 1920)")
+    camera.add_argument("--height", type=int, default=1080, help="requested capture height (default: 1080)")
     camera.add_argument("--fps", type=float, default=30.0, help="capture/output FPS (default: 30)")
     camera.add_argument("--mirror", action="store_true", help="mirror the transmitted image")
 
@@ -550,6 +603,19 @@ def build_parser() -> argparse.ArgumentParser:
     virtual.add_argument("--virtual-backend", help="e.g. obs, unitycapture, v4l2loopback")
     virtual.add_argument("--virtual-device", help="exact virtual device name/path")
     virtual.add_argument("--preview", action="store_true", help="show a local preview window")
+    framing = parser.add_argument_group("output framing")
+    framing.add_argument(
+        "--aspect",
+        choices=("source", "4:3", "16:9"),
+        default="source",
+        help="broadcast frame aspect; 'source' uses the camera native size (default)",
+    )
+    framing.add_argument(
+        "--fit",
+        choices=("crop", "pad"),
+        default="crop",
+        help="fit a non-matching source into the output aspect: crop (default) or pad",
+    )
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     return parser
 
@@ -599,6 +665,22 @@ def run(args: argparse.Namespace) -> int:
             max_camera_index=args.max_camera_index,
         ).start()
 
+        if args.aspect == "source":
+            out_w, out_h = stream.width, stream.height
+        else:
+            # Snap to a standard resolution the conferencing app actually
+            # enumerates. v4l2loopback accepts any size, but WebRTC clients
+            # (e.g. the Linux Teams client) only render standard capture sizes
+            # correctly; an off-table size such as 1440x1080 is stretched to
+            # fit the app's expected aspect. We pick the largest standard
+            # height <= the camera height for the requested aspect.
+            std_4_3 = [(960, 720), (800, 600), (640, 480)]
+            std_16_9 = [(1920, 1080), (1280, 720), (640, 360)]
+            candidates = std_4_3 if args.aspect == "4:3" else std_16_9
+            out_h, out_w = max(
+                (h, w) for (w, h) in candidates if h <= stream.height
+            )
+
         remover = BackgroundRemover(
             model_selection=args.model,
             inference_width=args.inference_width,
@@ -609,8 +691,8 @@ def run(args: argparse.Namespace) -> int:
         )
 
         broadcaster = VirtualBroadcaster(
-            width=stream.width,
-            height=stream.height,
+            width=out_w,
+            height=out_h,
             fps=args.fps,
             backend=args.virtual_backend,
             device=args.virtual_device,
@@ -619,8 +701,8 @@ def run(args: argparse.Namespace) -> int:
         ).start()
         LOGGER.info(
             "Broadcasting %dx%d at %.2f FPS to %s (%s backend, %s)",
-            stream.width,
-            stream.height,
+            out_w,
+            out_h,
             args.fps,
             broadcaster.device,
             broadcaster.active_backend,
@@ -649,6 +731,11 @@ def run(args: argparse.Namespace) -> int:
                 frame = cv2.flip(frame, 1)
 
             alpha = remover.alpha_matte(frame)
+            background_bgr = (
+                args.alpha_fallback
+                if args.background.transparent
+                else args.background.bgr
+            )
             if args.background.transparent and broadcaster.supports_alpha:
                 output = remover.make_rgba(frame, alpha)
                 # OpenCV previews have no alpha-aware window. Show the same matte
@@ -659,13 +746,18 @@ def run(args: argparse.Namespace) -> int:
                     else None
                 )
             else:
-                background_bgr = (
-                    args.alpha_fallback
-                    if args.background.transparent
-                    else args.background.bgr
-                )
                 output = remover.composite_bgr(frame, alpha, background_bgr)
                 preview = output
+
+            if (out_w, out_h) != (stream.width, stream.height):
+                # Pad color is transparent only when the backend carries alpha;
+                # otherwise the solid fallback color keeps borders consistent.
+                pad_bgr = (0, 0, 0) if broadcaster.supports_alpha else background_bgr
+                output = fit_to_target(output, out_w, out_h, args.fit, pad_bgr)
+                if preview is not None:
+                    preview = fit_to_target(
+                        preview, out_w, out_h, args.fit, args.alpha_fallback
+                    )
 
             broadcaster.submit(output)
 

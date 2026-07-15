@@ -102,10 +102,35 @@ python main.py --inference-width 384 --model 1 --background '#000000'
 python main.py --background transparent --virtual-backend unitycapture
 ```
 
-Run `python main.py --help` for all controls. With no width/height arguments,
-the webcam driver's default mode is used. When dimensions are requested, a
-driver may negotiate the closest mode; SoloLens always broadcasts the actual
-frame dimensions returned by the camera.
+### Output framing and conferencing apps
+
+Some conferencing clients (notably the Linux Teams client, and several
+browser capture paths) open a virtual camera assuming a **4:3** frame even
+though the device advertises 16:9. The image is then stretched horizontally
+and looks "squished." SoloLens can broadcast a different aspect than the
+physical capture so the destination's expected shape is matched without
+distorting the subject:
+
+```bash
+# Output 4:3 (e.g. 1440x1080 from a 1080p capture) for a 4:3-only app
+python main.py --aspect 4:3
+
+# Pad instead of crop (adds solid-color bars instead of cutting the frame)
+python main.py --aspect 4:3 --fit pad
+```
+
+`--aspect source` (default) passes the camera native resolution straight
+through; use it when the consumer correctly honors the 16:9 format.
+`--fit crop` (default) scales to cover the target and trims the overflow,
+which keeps the full vertical framing of a webcam shot; `--fit pad` scales to
+fit and fills the remainder with the background color.
+
+Run `python main.py --help` for all controls. Width and height default to 1920x1080
+(the C920 and most modern webcams negotiate this as MJPG@30). Pass
+`--width`/`--height` to request a different mode; a driver may negotiate the
+closest mode and SoloLens always broadcasts the actual frame dimensions
+returned by the camera. Remove the defaults in the parser (or pass the
+original driver mode via a tiny wrapper) only if your camera lacks 1080p.
 
 ### Transparency limitation
 
