@@ -1,0 +1,7 @@
+# MediaPipe Selfie Segmentation is a legacy Solution API retained in 0.10.x.
+mediapipe>=0.10.21,<0.11
+numpy>=1.26,<3
+# MediaPipe depends on the contrib distribution, which also provides cv2.
+# Do not install opencv-python beside it; both packages own the cv2 namespace.
+opencv-contrib-python>=4.10,<5
+pyvirtualcam>=0.14,<0.16
